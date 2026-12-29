@@ -14,6 +14,8 @@
   "sickosoptimizeclient.configuration.optimizeDhRenderer": "Allow DH renderer changes",
   "sickosoptimizeclient.configuration.maxSceneDriftBlocks": "Maximum trial movement (blocks)",
   "sickosoptimizeclient.configuration.optimizeAtmosphereDistance": "Tune Atmosphere fog distance",
+  "sickosoptimizeclient.configuration.optimizeAtmosphereSlices": "Tune Atmosphere slice detail",
+  "sickosoptimizeclient.configuration.maxAtmosphereSlices": "Maximum Atmosphere slice detail",
   "sickosoptimizeclient.configuration.maxAtmosphereDistanceMultiplier": "Maximum fog distance",
   "sickosoptimizeclient.configuration.minimumSustainedSeconds": "Minimum stable seconds",
   "sickosoptimizeclient.configuration.fastTravelAtmosphereDistanceCap": "Fast travel fog distance cap"
