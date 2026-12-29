@@ -15,6 +15,8 @@ final class AtmosphereKnobs {
         double value(long token);
         boolean set(long token,double value);
         void release(long token);
+        default boolean supportsCommit(){return false;}
+        default boolean commit(long token){return false;}
     }
 
     static List<Knob> discover(double max) {
@@ -25,11 +27,14 @@ final class AtmosphereKnobs {
             Method value=api.getMethod("optimizerDistanceValueV1",long.class);
             Method set=api.getMethod("setOptimizerDistanceV1",long.class,double.class);
             Method release=api.getMethod("releaseOptimizerDistanceV1",long.class);
+            Method commit=OptionalCommit.find(api,"commitOptimizerDistanceV1",long.class);
             return acquire(new Port(){
                 public long acquire(){return (long) invoke(acquire);}
                 public double value(long token){return (double) invoke(value,token);}
                 public boolean set(long token,double v){return (boolean) invoke(set,token,v);}
                 public void release(long token){invoke(release,token);}
+                public boolean supportsCommit(){return commit!=null;}
+                public boolean commit(long token){return commit!=null&&(boolean)invoke(commit,token);}
             },max);
         } catch(ReflectiveOperationException | LinkageError | RuntimeException unavailable){return List.of();}
     }
@@ -57,8 +62,9 @@ final class AtmosphereKnobs {
         private final Port port;
         private final long token;
         private final TreeSet<Double> choices=new TreeSet<>(List.of(0.25,0.5,0.75,1.0,1.25,1.5,2.0,2.5,3.0,3.5,4.0));
-        private final double max;
+        private double max;
         private boolean lost;
+        private String acceptedSessionValue;
         Lease(Port port,long token,double max){this.port=port;this.token=token;this.max=max;choices.add(max);}
         private double current(){
             if(lost)return Double.NaN;
@@ -93,6 +99,22 @@ final class AtmosphereKnobs {
                 if(!port.set(token,v)){release();return false;}
                 return Double.compare(current(),v)==0;
             } catch(RuntimeException | LinkageError unavailable){release();return false;}
+        }
+        public void updateLimit(double max){if(Double.isFinite(max)&&max>=0.25&&max<=4.0){this.max=max;choices.add(max);}}
+        public boolean commitAccepted(){
+            if(!available())return false;
+            String accepted=get();
+            try {
+                if(port.supportsCommit()) {
+                    if(!port.commit(token)||!accepted.equals(get()))return false;
+                    acceptedSessionValue=null; // provider durably saved the new baseline
+                } else acceptedSessionValue=accepted; // legacy provider: retain owned override in this session
+                return true;
+            }catch(RuntimeException|LinkageError unavailable){return false;}
+        }
+        public boolean freezeAccepted(){
+            return acceptedSessionValue!=null&&!manuallyChanged()
+                &&(acceptedSessionValue.equals(get())||restore(acceptedSessionValue));
         }
         public void release(){
             try{port.release(token);}catch(RuntimeException | LinkageError ignored){}

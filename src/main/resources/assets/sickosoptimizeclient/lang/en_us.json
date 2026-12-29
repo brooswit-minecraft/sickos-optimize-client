@@ -20,5 +20,9 @@
   "sickosoptimizeclient.configuration.maxAtmosphereSlices": "Maximum Atmosphere slice detail",
   "sickosoptimizeclient.configuration.maxAtmosphereDistanceMultiplier": "Maximum fog distance",
   "sickosoptimizeclient.configuration.minimumSustainedSeconds": "Minimum stable seconds",
-  "sickosoptimizeclient.configuration.fastTravelAtmosphereDistanceCap": "Fast travel fog distance cap"
+  "sickosoptimizeclient.configuration.fastTravelAtmosphereDistanceCap": "Fast travel fog distance cap",
+  "sickosoptimizeclient.configuration.optimizeAtmosphereRenderMode": "Experimental fog renderer tuning",
+  "sickosoptimizeclient.configuration.optimizeAtmosphereRaymarchQuality": "Experimental raymarch quality tuning",
+  "sickosoptimizeclient.configuration.maxAtmosphereRayGrid": "Maximum raymarch grid resolution",
+  "sickosoptimizeclient.configuration.maxAtmosphereRaySteps": "Maximum raymarch sampling steps"
 }

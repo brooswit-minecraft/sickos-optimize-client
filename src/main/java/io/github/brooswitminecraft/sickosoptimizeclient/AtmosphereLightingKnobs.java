@@ -15,6 +15,8 @@ final class AtmosphereLightingKnobs {
         int value(long token);
         boolean set(long token,int value);
         void release(long token);
+        default boolean supportsCommit(){return false;}
+        default boolean commit(long token){return false;}
         int pending();
     }
 
@@ -26,12 +28,15 @@ final class AtmosphereLightingKnobs {
             Method value=type.getMethod("optimizerLightingWorkValueV1",long.class);
             Method set=type.getMethod("setOptimizerLightingWorkV1",long.class,int.class);
             Method release=type.getMethod("releaseOptimizerLightingWorkV1",long.class);
+            Method commit=OptionalCommit.find(type,"commitOptimizerLightingWorkV1",long.class);
             Method pending=Class.forName("io.github.brooswitminecraft.dynamicatmosphere.client.lighting.WorldIlluminationClient").getMethod("optimizerLightingWorkPendingV1");
             return acquire(new Port() {
                 public long acquire(){return (long)invoke(acquire);}
                 public int value(long token){return (int)invoke(value,token);}
                 public boolean set(long token,int v){return (boolean)invoke(set,token,v);}
                 public void release(long token){invoke(release,token);}
+                public boolean supportsCommit(){return commit!=null;}
+                public boolean commit(long token){return commit!=null&&(boolean)invoke(commit,token);}
                 public int pending(){return (int)invoke(pending);}
             },max);
         } catch(ReflectiveOperationException|LinkageError|RuntimeException unavailable){return List.of();}
@@ -60,9 +65,10 @@ final class AtmosphereLightingKnobs {
     private static final class Lease implements Knob {
         private final Port port;
         private final long token;
-        private final int max;
+        private int max;
         private final TreeSet<Integer> rungs=new TreeSet<>(List.of(1,2,3,4,6,8,12,16,24,32));
         private boolean lost;
+        private String acceptedSessionValue;
         Lease(Port port,long token,int max){this.port=port;this.token=token;this.max=max;rungs.add(max);}
         private int current(){
             if(lost)return -1;
@@ -102,6 +108,22 @@ final class AtmosphereLightingKnobs {
                 return true;
             }catch(NumberFormatException invalid){return false;}
             catch(RuntimeException|LinkageError unavailable){release();return false;}
+        }
+        public void updateLimit(double max){if(Double.isFinite(max)&&max>=1&&max<=32&&max==Math.rint(max)){this.max=(int)max;rungs.add(this.max);}}
+        public boolean commitAccepted(){
+            if(!available())return false;
+            String accepted=get();
+            try {
+                if(port.supportsCommit()) {
+                    if(!port.commit(token)||!accepted.equals(get()))return false;
+                    acceptedSessionValue=null; // provider durably saved the new baseline
+                } else acceptedSessionValue=accepted; // legacy provider: retain owned override in this session
+                return true;
+            }catch(RuntimeException|LinkageError unavailable){return false;}
+        }
+        public boolean freezeAccepted(){
+            return acceptedSessionValue!=null&&!manuallyChanged()
+                &&(acceptedSessionValue.equals(get())||restore(acceptedSessionValue));
         }
         public void release(){
             if(lost)return;

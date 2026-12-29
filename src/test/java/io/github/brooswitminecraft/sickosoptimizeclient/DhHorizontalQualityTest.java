@@ -20,6 +20,13 @@ class DhHorizontalQualityTest {
     private static Knob lease(Fake quality,Fake renderer)throws Exception{
         return new DhKnobs.Lease(DhKnobs.HORIZONTAL_ID,Fake.class,quality,0,renderer,DhKnobs.HORIZONTAL_RANKS);
     }
+    @Test void acceptedSessionOverrideFreezesButIndependentOverridesWin()throws Exception{
+        var q=new Fake(Quality.MEDIUM);var renderer=new Fake(true);var k=lease(q,renderer);var frozen=new FrozenOptional();
+        assertTrue(k.set("HIGH"));assertTrue(k.commitAccepted());assertTrue(k.set("EXTREME"));
+        renderer.manual=false;frozen.freeze(k);assertEquals(Quality.HIGH,q.getValue());
+        assertSame(k,frozen.resume(k.id(),0).getFirst());frozen.freeze(k);q.api=Quality.LOW;
+        frozen.validate();assertTrue(frozen.resume(k.id(),0).isEmpty());assertEquals(Quality.LOW,q.api);
+    }
     @Test void oneStepOrderAndNoUnrecognizedEnum()throws Exception{
         assertEquals(java.util.List.of("LOWEST","LOW","MEDIUM","HIGH","EXTREME"),DhKnobs.HORIZONTAL_RANKS);
         var q=new Fake(Quality.MEDIUM);var k=lease(q,new Fake(true));
