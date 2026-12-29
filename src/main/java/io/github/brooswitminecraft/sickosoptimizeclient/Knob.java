@@ -11,5 +11,6 @@ interface Knob {
     default boolean available() { return true; }
     default boolean manuallyChanged() { return false; }
     default void release() {}
+    default boolean sampleReady() { return true; }
     default int settleSeconds() { return 6; }
 }

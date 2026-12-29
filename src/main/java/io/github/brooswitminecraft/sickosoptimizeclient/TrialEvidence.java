@@ -34,11 +34,16 @@ final class TrialEvidence {
 
     Choice choose(List<Knob> knobs, int cursor, Set<String> skipped, Set<String> rejected,
                   TrialPolicy.Direction direction, TrialPolicy.Sample sample, int target) {
+        return choose(knobs,cursor,skipped,rejected,direction,sample,target,Set.of());
+    }
+
+    Choice choose(List<Knob> knobs, int cursor, Set<String> skipped, Set<String> rejected,
+                  TrialPolicy.Direction direction, TrialPolicy.Sample sample, int target, Set<String> invalidWindow) {
         Choice choice = null;
         for (int i = 0; i < knobs.size(); i++) {
             int index = Math.floorMod(cursor + i, knobs.size());
             Knob knob = knobs.get(index);
-            if (skipped.contains(knob.id()) || !knob.available()) continue;
+            if (skipped.contains(knob.id()) || invalidWindow.contains(knob.id()) || !knob.available()) continue;
             String before = knob.get();
             String after = TrialPolicy.candidate(knob, before, direction, sample, target, rejected);
             if (after == null) continue;
