@@ -27,8 +27,8 @@ public final class SickosOptimizeClientMod {
     private static final Logger LOG=LogUtils.getLogger();
     private static final ModConfigSpec SPEC;
     private static final ModConfigSpec.BooleanValue ENABLE, DH, CLOUDS, DH_RENDERER, ATMOSPHERE;
-    private static final ModConfigSpec.DoubleValue MAX_ATMOSPHERE_DISTANCE;
-    private static final ModConfigSpec.IntValue TARGET, WINDOW, COOLDOWN, MAX_VIEW, MAX_DH, SCENE_DRIFT;
+    private static final ModConfigSpec.DoubleValue MAX_ATMOSPHERE_DISTANCE, FAST_ATMOSPHERE_CAP;
+    private static final ModConfigSpec.IntValue TARGET, WINDOW, COOLDOWN, MAX_VIEW, MAX_DH, SCENE_DRIFT, SUSTAINED;
     static {
         var b=new ModConfigSpec.Builder();
         ENABLE=b.comment("Adaptive local-only graphics adjustments. Disable to stop trials; committed vanilla settings are retained.").define("enabled",true);
@@ -40,15 +40,21 @@ public final class SickosOptimizeClientMod {
         MAX_DH=b.defineInRange("maxDistantHorizonsRadius",256,16,1024);
         ATMOSPHERE=b.comment("Allow temporary Atmosphere visual distance trials, never disabling fog or changing simulation. Manual config reload wins.").define("optimizeAtmosphereDistance",true);
         MAX_ATMOSPHERE_DISTANCE=b.defineInRange("maxAtmosphereDistanceMultiplier",4.0,0.25,4.0);
+        FAST_ATMOSPHERE_CAP=b.comment("Temporary maximum fog distance on high-speed or cold travel; 4 disables the guard. Never increases quality mid-travel. Still-scene experiments recover quality gradually. Requires Atmosphere tuning.").defineInRange("fastTravelAtmosphereDistanceCap",1.0,0.25,4.0);
         CLOUDS=b.comment("Allow cloud toggling trials; off preserves the player’s cloud selection.").define("optimizeClouds",false);
         DH_RENDERER=b.comment("Allow turning the DH renderer on/off; off preserves the player’s renderer selection.").define("optimizeDhRenderer",false);
         SCENE_DRIFT=b.comment("Maximum displacement from a sample/paired trial origin; larger changes invalidate trials.").defineInRange("maxSceneDriftBlocks",16,2,64);
+        SUSTAINED=b.comment("Seconds a motion state must be sustained before it is considered stable. Moving workloads are diagnostic-only until comparable moving trials are verified.").defineInRange("minimumSustainedSeconds",4,2,15);
         SPEC=b.build();
     }
     private final TrialJournal journal=new TrialJournal(FMLPaths.CONFIGDIR.get().resolve("sickosoptimizeclient-pending.properties"));
     private final double[] gaps=new double[8192];
     private int count; private double sum; private long lastFrame, start, notBefore;
-    private Object world; private double x,y,z; private boolean position, recovered, failed, previouslyActive, dhDiscovered, atmosphereDiscovered;
+    private Object world; private boolean recovered, failed, previouslyActive, dhDiscovered, atmosphereDiscovered;
+    private final MotionTracker motion = new MotionTracker();
+    private final FastTravelGuard fastTravelGuard = new FastTravelGuard();
+    private final MotionSampleWindow motionSamples = new MotionSampleWindow();
+    private MotionTracker.State lastStableMotion = MotionTracker.State.WARMING;
     private double atmosphereMax;
     private List<Knob> knobs=List.of(); private final Map<String,String> remembered=new HashMap<>(); private final Set<String> skipped=new HashSet<>(); private final Set<String> rejected=new HashSet<>(); private int cursor;
     private Trial trial; private TrialPolicy.Sample candidate, exhausted; private Scene windowScene; private boolean sceneChanged; private TrialPolicy.Direction lastDirection=TrialPolicy.Direction.HOLD;
@@ -64,7 +70,13 @@ public final class SickosOptimizeClientMod {
         NeoForge.EVENT_BUS.addListener(this::tick); NeoForge.EVENT_BUS.addListener(this::frame); NeoForge.EVENT_BUS.addListener(this::shutdown);
     }
     private void frame(RenderFrameEvent.Post ignored){
-        Minecraft mc=Minecraft.getInstance(); if(!previouslyActive || mc.screen!=null || !mc.isWindowActive()) {lastFrame=0;return;}
+        Minecraft mc=Minecraft.getInstance();
+        if(mc.screen!=null || !mc.isWindowActive() || mc.level==null || mc.player==null || mc.isPaused()) {motionSamples.clear();lastFrame=0;return;}
+        if(motionSamples.state()!=MotionTracker.State.WARMING){
+            var diagnostic=motionSamples.frame(System.nanoTime(),WINDOW.get());
+            if(diagnostic!=null)LOG.info("Optimizer motion sample {} [{}]; diagnostic only",motionSamples.state(),diagnostic.summary());
+        }
+        if(!previouslyActive) {lastFrame=0;return;}
         long now=System.nanoTime(); if(now<notBefore){lastFrame=0;return;} Scene here=scene(mc);if(here==null)return;if(windowScene==null)windowScene=here;if(!windowScene.near(here,SCENE_DRIFT.get())||(trial!=null&&!trial.scene.near(here,SCENE_DRIFT.get()))){sceneChanged=true;lastFrame=0;return;} if(lastFrame!=0){double ms=(now-lastFrame)/1_000_000.0;if(ms>0 && ms<=5000 && count<gaps.length){gaps[count++]=ms;sum+=ms;}else if(ms>5000){resetWindow(now);}}
         lastFrame=now;
     }
@@ -78,15 +90,27 @@ public final class SickosOptimizeClientMod {
             if(!recovered){knobs=vanilla(mc.options);recover(mc.options);recovered=true;}
             boolean inWorld=ENABLE.get() && mc.level!=null && mc.player!=null && mc.screen==null && !mc.isPaused() && mc.isWindowActive();
             if(mc.options.framerateLimit().get()>0 && mc.options.framerateLimit().get()<TARGET.get()){inWorld=false;}
-            boolean worldChanged=world!=mc.level;boolean teleported=false;
-            if(mc.player!=null){double nx=mc.player.getX(),ny=mc.player.getY(),nz=mc.player.getZ();teleported=position&&(Math.abs(nx-x)>48||Math.abs(ny-y)>48||Math.abs(nz-z)>48);x=nx;y=ny;z=nz;position=true;}else position=false;
-            if(worldChanged || teleported || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");if(worldChanged||!ENABLE.get()){releaseOptional();dhDiscovered=false;atmosphereDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged||teleported)settle(now,8);previouslyActive=false;world=mc.level;return;}
-            if(!previouslyActive){previouslyActive=true;settle(now,6);return;}
-            if(!DH.get()&&dhDiscovered){if(trial!=null)rollback(mc.options,"DH disabled");removeOptional("dh_");dhDiscovered=false;settle(now,6);return;}
-            if(atmosphereDiscovered&&(!ATMOSPHERE.get()||Double.compare(atmosphereMax,MAX_ATMOSPHERE_DISTANCE.get())!=0)){if(trial!=null)rollback(mc.options,"Atmosphere optimizer settings changed");removeOptional("atmosphere_");atmosphereDiscovered=false;settle(now,6);return;}
+            boolean worldChanged=world!=mc.level;
+            if(worldChanged || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");motion.reset();motionSamples.state(MotionTracker.State.WARMING);lastStableMotion=MotionTracker.State.WARMING;if(worldChanged||!ENABLE.get()){fastTravelGuard.reset();releaseOptional();dhDiscovered=false;atmosphereDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged)settle(now,8);previouslyActive=false;world=mc.level;return;}
+            MotionTracker.State workload=motion.observe(now,mc.player.getX(),mc.player.getY(),mc.player.getZ(),SUSTAINED.get());
+            if(!DH.get()&&dhDiscovered){if(trial!=null)rollback(mc.options,"DH disabled");removeOptional("dh_");motionSamples.clear();dhDiscovered=false;settle(now,6);return;}
+            if(atmosphereDiscovered&&(!ATMOSPHERE.get()||Double.compare(atmosphereMax,MAX_ATMOSPHERE_DISTANCE.get())!=0)){if(trial!=null)rollback(mc.options,"Atmosphere optimizer settings changed");removeOptional("atmosphere_");motionSamples.clear();atmosphereDiscovered=false;settle(now,6);return;}
             if(DH.get()&&!dhDiscovered){var dh=DhKnobs.discover(MAX_DH.get(),DH_RENDERER.get());if(!dh.isEmpty()){addKnobs(dh);dhDiscovered=true;}}
             if(ATMOSPHERE.get()&&!atmosphereDiscovered){atmosphereMax=MAX_ATMOSPHERE_DISTANCE.get();addKnobs(AtmosphereKnobs.discover(atmosphereMax));atmosphereDiscovered=true;}
-            for(Knob k:knobs){if(k.manuallyChanged() || (remembered.containsKey(k.id())&&!Objects.equals(remembered.get(k.id()),k.get()))){ skipped.add(k.id()); if(trial!=null&&trial.knob==k){journal.clear();trial=null;candidate=null;settle(now,5);LOG.info("Optimizer yielded {} to manual change",k.id());} }}
+            for(Knob k:knobs){if(k.manuallyChanged() || (remembered.containsKey(k.id())&&!Objects.equals(remembered.get(k.id()),k.get()))){ if(skipped.add(k.id()))motionSamples.clear(); if(trial!=null&&trial.knob==k){journal.clear();trial=null;candidate=null;settle(now,5);LOG.info("Optimizer yielded {} to manual change",k.id());} }}
+            // Roll back the interrupted trial before any new motion state may collect samples.
+            // Moving bins are deliberately diagnostic-only until route/load matching is proven.
+            if(workload!=MotionTracker.State.STILL){
+                if(trial!=null)rollback(mc.options,"motion state changed; inconclusive");
+                if(previouslyActive){rejected.clear();exhausted=null;settle(now,5);}
+                previouslyActive=false;motionSamples.state(workload);
+                if(fastTravelGuard.enter(workload)) applyFastAtmosphereGuard(workload);
+                noteMotion(workload);return;
+            }
+            fastTravelGuard.enter(workload);
+            motionSamples.state(MotionTracker.State.WARMING);
+            noteMotion(workload);
+            if(!previouslyActive){previouslyActive=true;settle(now,6);return;}
             if(sceneChanged){if(trial!=null)rollback(mc.options,"scene changed; inconclusive");settle(now,5);return;}
             if(now<notBefore || now-start<TimeUnit.SECONDS.toNanos(WINDOW.get()))return;
             Scene sampledScene=windowScene;TrialPolicy.Sample s=sample();resetWindow(now);if(!s.valid()){if(trial!=null)rollback(mc.options,"invalid window");settle(now,5);return;}
@@ -121,7 +145,26 @@ public final class SickosOptimizeClientMod {
                 if(!k.set(next)||!Objects.equals(k.get(),next)){rollback(mc.options,"unsupported adapter change");skipped.add(k.id());settle(now,5);return;}
                 remembered.put(k.id(),next);LOG.info("Optimizer trying {} {} -> {} from {} fps; baseline [{}]",k.id(),before,next,Math.round(s.fps()),s.summary());settle(now,k.settleSeconds());return;}
             LOG.info("Optimizer search exhausted at {} fps (target {}); cooldown; baseline [{}]",Math.round(s.fps()),TARGET.get(),s.summary());exhausted=s;settle(now,COOLDOWN.get());
-        }catch(IOException|RuntimeException e){try{if(trial!=null)rollback(mc.options,"error");}catch(Exception ignoredFailure){}failed=true;releaseOptional();LOG.warn("Optimizer disabled for this session; see pending journal if present ({})",e.getClass().getSimpleName());}
+        }catch(IOException|RuntimeException e){try{if(trial!=null)rollback(mc.options,"error");}catch(Exception ignoredFailure){}failed=true;motionSamples.state(MotionTracker.State.WARMING);releaseOptional();LOG.warn("Optimizer disabled for this session; see pending journal if present ({})",e.getClass().getSimpleName());}
+    }
+    private void applyFastAtmosphereGuard(MotionTracker.State workload){
+        if(!ATMOSPHERE.get())return;
+        for(Knob k:knobs){
+            if(!k.id().equals(AtmosphereKnobs.ID)||k.persisted()||skipped.contains(k.id())||!k.available())continue;
+            String before=k.get(),after=FastTravelGuard.cap(before,FAST_ATMOSPHERE_CAP.get());
+            if(after==null)return;
+            if(k.set(after)&&Objects.equals(k.get(),after)){
+                remembered.put(k.id(),after);rejected.clear();exhausted=null;motionSamples.clear();
+                LOG.info("Optimizer fast-travel guard {} {} -> {} ({}); recover through still-scene trials",k.id(),before,after,workload);
+            }else {k.release();skipped.add(k.id());remembered.remove(k.id());}
+            return;
+        }
+    }
+    private void noteMotion(MotionTracker.State workload){
+        if(workload!=MotionTracker.State.WARMING && workload!=lastStableMotion){
+            LOG.info("Optimizer motion workload: {} (learning only in sustained still scenes)",workload);
+            lastStableMotion=workload;
+        }
     }
     private void recover(Options options)throws IOException{
         TrialJournal.Pending p=journal.read();if(p==null)return;Knob k=knobs.stream().filter(q->q.id().equals(p.key())).findFirst().orElse(null);if(k==null&&p.key().equals("clouds"))k=ordered("clouds",options.cloudStatus(),List.of(CloudStatus.OFF,CloudStatus.FAST,CloudStatus.FANCY),6);if(k==null)throw new IOException("Unknown pending knob");
