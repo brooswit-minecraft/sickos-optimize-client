@@ -54,6 +54,7 @@ public final class SickosOptimizeClientMod {
     private final MotionTracker motion = new MotionTracker();
     private final FastTravelGuard fastTravelGuard = new FastTravelGuard();
     private final MotionSampleWindow motionSamples = new MotionSampleWindow();
+    private final TrialEvidence evidence = new TrialEvidence();
     private MotionTracker.State lastStableMotion = MotionTracker.State.WARMING;
     private double atmosphereMax;
     private List<Knob> knobs=List.of(); private final Map<String,String> remembered=new HashMap<>(); private final Set<String> skipped=new HashSet<>(); private final Set<String> rejected=new HashSet<>(); private int cursor;
@@ -91,13 +92,13 @@ public final class SickosOptimizeClientMod {
             boolean inWorld=ENABLE.get() && mc.level!=null && mc.player!=null && mc.screen==null && !mc.isPaused() && mc.isWindowActive();
             if(mc.options.framerateLimit().get()>0 && mc.options.framerateLimit().get()<TARGET.get()){inWorld=false;}
             boolean worldChanged=world!=mc.level;
-            if(worldChanged || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");motion.reset();motionSamples.state(MotionTracker.State.WARMING);lastStableMotion=MotionTracker.State.WARMING;if(worldChanged||!ENABLE.get()){fastTravelGuard.reset();releaseOptional();dhDiscovered=false;atmosphereDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged)settle(now,8);previouslyActive=false;world=mc.level;return;}
+            if(worldChanged || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");motion.reset();motionSamples.state(MotionTracker.State.WARMING);lastStableMotion=MotionTracker.State.WARMING;if(worldChanged||!ENABLE.get()){fastTravelGuard.reset();releaseOptional();dhDiscovered=false;atmosphereDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();evidence.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged)settle(now,8);previouslyActive=false;world=mc.level;return;}
             MotionTracker.State workload=motion.observe(now,mc.player.getX(),mc.player.getY(),mc.player.getZ(),SUSTAINED.get());
             if(!DH.get()&&dhDiscovered){if(trial!=null)rollback(mc.options,"DH disabled");removeOptional("dh_");motionSamples.clear();dhDiscovered=false;settle(now,6);return;}
             if(atmosphereDiscovered&&(!ATMOSPHERE.get()||Double.compare(atmosphereMax,MAX_ATMOSPHERE_DISTANCE.get())!=0)){if(trial!=null)rollback(mc.options,"Atmosphere optimizer settings changed");removeOptional("atmosphere_");motionSamples.clear();atmosphereDiscovered=false;settle(now,6);return;}
             if(DH.get()&&!dhDiscovered){var dh=DhKnobs.discover(MAX_DH.get(),DH_RENDERER.get());if(!dh.isEmpty()){addKnobs(dh);dhDiscovered=true;}}
             if(ATMOSPHERE.get()&&!atmosphereDiscovered){atmosphereMax=MAX_ATMOSPHERE_DISTANCE.get();addKnobs(AtmosphereKnobs.discover(atmosphereMax));atmosphereDiscovered=true;}
-            for(Knob k:knobs){if(k.manuallyChanged() || (remembered.containsKey(k.id())&&!Objects.equals(remembered.get(k.id()),k.get()))){ if(skipped.add(k.id()))motionSamples.clear(); if(trial!=null&&trial.knob==k){journal.clear();trial=null;candidate=null;settle(now,5);LOG.info("Optimizer yielded {} to manual change",k.id());} }}
+            for(Knob k:knobs){if(k.manuallyChanged() || (remembered.containsKey(k.id())&&!Objects.equals(remembered.get(k.id()),k.get()))){ if(skipped.add(k.id())){motionSamples.clear();evidence.clear();} if(trial!=null&&trial.knob==k){journal.clear();trial=null;candidate=null;settle(now,5);LOG.info("Optimizer yielded {} to manual change",k.id());} }}
             // Roll back the interrupted trial before any new motion state may collect samples.
             // Moving bins are deliberately diagnostic-only until route/load matching is proven.
             if(workload!=MotionTracker.State.STILL){
@@ -125,6 +126,7 @@ public final class SickosOptimizeClientMod {
                     remembered.put(t.knob.id(),t.before);candidate=s;settle(now,t.knob.settleSeconds());return;
                 }
                 boolean confirmed=TrialPolicy.confirm(t.direction,t.baseline,candidate,s,TARGET.get());
+                evidence.record(t.knob,t.direction,t.before,t.after,TARGET.get(),t.baseline,candidate,s);
                 if(confirmed){ // Journal stays until accepted setting is saved; a crash before clear restores conservatively.
                     if(!t.knob.set(t.after)||!Objects.equals(t.knob.get(),t.after))throw new IOException("confirmed change refused");
                     if(t.knob.persisted())mc.options.save();remembered.put(t.knob.id(),t.after);journal.clear();
@@ -139,11 +141,14 @@ public final class SickosOptimizeClientMod {
             var direction=TrialPolicy.direction(s,TARGET.get());if(direction==TrialPolicy.Direction.HOLD){settle(now,COOLDOWN.get());return;}
             if(direction!=lastDirection){rejected.clear();exhausted=null;lastDirection=direction;}
             if(exhausted!=null){double fpsChange=Math.abs(s.fps()-exhausted.fps())/exhausted.fps();double p95Change=Math.abs(s.p95Millis()-exhausted.p95Millis())/exhausted.p95Millis();if(fpsChange<.15&&p95Change<.20){settle(now,COOLDOWN.get());return;}rejected.clear();exhausted=null;}
-            for(int i=0;i<knobs.size();i++){Knob k=knobs.get(Math.floorMod(cursor++,knobs.size()));if(skipped.contains(k.id())||!k.available())continue;String before=k.get(),next=TrialPolicy.candidate(k,before,direction,s,TARGET.get(),rejected);if(next==null)continue;
+            var choice=evidence.choose(knobs,cursor,skipped,rejected,direction,s,TARGET.get());
+            if(choice!=null){
+                Knob k=choice.knob();String before=choice.before(),next=choice.after();
+                cursor=choice.index()+1;
                 if(k.persisted())journal.write(new TrialJournal.Pending(k.id(),before,next));
                 if(sampledScene==null){journal.clear();settle(now,5);return;}trial=new Trial(k,before,next,direction,s,sampledScene);candidate=null;
                 if(!k.set(next)||!Objects.equals(k.get(),next)){rollback(mc.options,"unsupported adapter change");skipped.add(k.id());settle(now,5);return;}
-                remembered.put(k.id(),next);LOG.info("Optimizer trying {} {} -> {} from {} fps; baseline [{}]",k.id(),before,next,Math.round(s.fps()),s.summary());settle(now,k.settleSeconds());return;}
+                remembered.put(k.id(),next);LOG.info("Optimizer trying {} {} -> {} from {} fps; baseline [{}]; evidence priority {}",k.id(),before,next,Math.round(s.fps()),s.summary(),choice.priority());settle(now,k.settleSeconds());return;}
             LOG.info("Optimizer search exhausted at {} fps (target {}); cooldown; baseline [{}]",Math.round(s.fps()),TARGET.get(),s.summary());exhausted=s;settle(now,COOLDOWN.get());
         }catch(IOException|RuntimeException e){try{if(trial!=null)rollback(mc.options,"error");}catch(Exception ignoredFailure){}failed=true;motionSamples.state(MotionTracker.State.WARMING);releaseOptional();LOG.warn("Optimizer disabled for this session; see pending journal if present ({})",e.getClass().getSimpleName());}
     }
@@ -178,7 +183,7 @@ public final class SickosOptimizeClientMod {
             if(!k.persisted()&&k.id().startsWith(prefix)){k.release();remembered.remove(k.id());skipped.remove(k.id());}
             else retained.add(k);
         }
-        knobs=List.copyOf(retained);rejected.clear();exhausted=null;
+        knobs=List.copyOf(retained);rejected.clear();evidence.clear();exhausted=null;
     }
     private void releaseOptional(){for(Knob k:knobs)if(!k.persisted())k.release();}
     private void shutdown(GameShuttingDownEvent ignored){try{rollback(Minecraft.getInstance().options,"shutdown");}catch(Exception e){LOG.warn("Pending optimizer trial retained for recovery");}releaseOptional();}
