@@ -1,0 +1,17 @@
+{
+  "sickosoptimizeclient.configuration.title": "Sickos Optimize Client",
+  "sickosoptimizeclient.configuration.section.sickosoptimizeclient.client.toml": "Adaptive quality",
+  "sickosoptimizeclient.configuration.section.sickosoptimizeclient.client.toml.title": "Adaptive quality",
+  "sickosoptimizeclient.configuration.enabled": "Adaptive optimizer",
+  "sickosoptimizeclient.configuration.targetFps": "Target FPS",
+  "sickosoptimizeclient.configuration.windowSeconds": "Sample duration (seconds)",
+  "sickosoptimizeclient.configuration.cooldownSeconds": "Search cooldown (seconds)",
+  "sickosoptimizeclient.configuration.maxVanillaViewDistance": "Maximum view distance",
+  "sickosoptimizeclient.configuration.distantHorizons": "Tune Distant Horizons",
+  "sickosoptimizeclient.configuration.maxDistantHorizonsRadius": "Maximum DH radius",
+  "sickosoptimizeclient.configuration.optimizeClouds": "Allow cloud changes",
+  "sickosoptimizeclient.configuration.optimizeDhRenderer": "Allow DH renderer changes",
+  "sickosoptimizeclient.configuration.maxSceneDriftBlocks": "Maximum trial movement (blocks)",
+  "sickosoptimizeclient.configuration.optimizeAtmosphereDistance": "Tune Atmosphere fog distance",
+  "sickosoptimizeclient.configuration.maxAtmosphereDistanceMultiplier": "Maximum fog distance"
+}

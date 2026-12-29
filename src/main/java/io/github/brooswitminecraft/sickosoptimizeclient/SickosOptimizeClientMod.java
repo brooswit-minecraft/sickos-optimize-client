@@ -26,7 +26,8 @@ public final class SickosOptimizeClientMod {
     public static final String MODID="sickosoptimizeclient";
     private static final Logger LOG=LogUtils.getLogger();
     private static final ModConfigSpec SPEC;
-    private static final ModConfigSpec.BooleanValue ENABLE, DH, CLOUDS, DH_RENDERER;
+    private static final ModConfigSpec.BooleanValue ENABLE, DH, CLOUDS, DH_RENDERER, ATMOSPHERE;
+    private static final ModConfigSpec.DoubleValue MAX_ATMOSPHERE_DISTANCE;
     private static final ModConfigSpec.IntValue TARGET, WINDOW, COOLDOWN, MAX_VIEW, MAX_DH, SCENE_DRIFT;
     static {
         var b=new ModConfigSpec.Builder();
@@ -37,6 +38,8 @@ public final class SickosOptimizeClientMod {
         MAX_VIEW=b.comment("Maximum vanilla render distance optimizer may select.").defineInRange("maxVanillaViewDistance",24,2,32);
         DH=b.comment("Enable temporary public-API Distant Horizons 3.4.1 overrides (no config file writes). Clears on disconnect/disable/shutdown.").define("distantHorizons",true);
         MAX_DH=b.defineInRange("maxDistantHorizonsRadius",256,16,1024);
+        ATMOSPHERE=b.comment("Allow temporary Atmosphere visual distance trials, never disabling fog or changing simulation. Manual config reload wins.").define("optimizeAtmosphereDistance",true);
+        MAX_ATMOSPHERE_DISTANCE=b.defineInRange("maxAtmosphereDistanceMultiplier",4.0,0.25,4.0);
         CLOUDS=b.comment("Allow cloud toggling trials; off preserves the player’s cloud selection.").define("optimizeClouds",false);
         DH_RENDERER=b.comment("Allow turning the DH renderer on/off; off preserves the player’s renderer selection.").define("optimizeDhRenderer",false);
         SCENE_DRIFT=b.comment("Maximum displacement from a sample/paired trial origin; larger changes invalidate trials.").defineInRange("maxSceneDriftBlocks",16,2,64);
@@ -45,7 +48,8 @@ public final class SickosOptimizeClientMod {
     private final TrialJournal journal=new TrialJournal(FMLPaths.CONFIGDIR.get().resolve("sickosoptimizeclient-pending.properties"));
     private final double[] gaps=new double[8192];
     private int count; private double sum; private long lastFrame, start, notBefore;
-    private Object world; private double x,y,z; private boolean position, recovered, failed, previouslyActive, dhDiscovered;
+    private Object world; private double x,y,z; private boolean position, recovered, failed, previouslyActive, dhDiscovered, atmosphereDiscovered;
+    private double atmosphereMax;
     private List<Knob> knobs=List.of(); private final Map<String,String> remembered=new HashMap<>(); private final Set<String> skipped=new HashSet<>(); private final Set<String> rejected=new HashSet<>(); private int cursor;
     private Trial trial; private TrialPolicy.Sample candidate, exhausted; private Scene windowScene; private boolean sceneChanged; private TrialPolicy.Direction lastDirection=TrialPolicy.Direction.HOLD;
     private record Scene(double x,double y,double z,float yaw,float pitch) {
@@ -55,6 +59,8 @@ public final class SickosOptimizeClientMod {
     private record Trial(Knob knob,String before,String after,TrialPolicy.Direction direction,TrialPolicy.Sample baseline,Scene scene) {}
     public SickosOptimizeClientMod(ModContainer container) {
         container.registerConfig(ModConfig.Type.CLIENT,SPEC,"sickosoptimizeclient-client.toml");
+        container.registerExtensionPoint(net.neoforged.neoforge.client.gui.IConfigScreenFactory.class,
+            net.neoforged.neoforge.client.gui.ConfigurationScreen::new);
         NeoForge.EVENT_BUS.addListener(this::tick); NeoForge.EVENT_BUS.addListener(this::frame); NeoForge.EVENT_BUS.addListener(this::shutdown);
     }
     private void frame(RenderFrameEvent.Post ignored){
@@ -74,10 +80,12 @@ public final class SickosOptimizeClientMod {
             if(mc.options.framerateLimit().get()>0 && mc.options.framerateLimit().get()<TARGET.get()){inWorld=false;}
             boolean worldChanged=world!=mc.level;boolean teleported=false;
             if(mc.player!=null){double nx=mc.player.getX(),ny=mc.player.getY(),nz=mc.player.getZ();teleported=position&&(Math.abs(nx-x)>48||Math.abs(ny-y)>48||Math.abs(nz-z)>48);x=nx;y=ny;z=nz;position=true;}else position=false;
-            if(worldChanged || teleported || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");if(worldChanged||!ENABLE.get()){releaseDh();dhDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged||teleported)settle(now,8);previouslyActive=false;world=mc.level;return;}
+            if(worldChanged || teleported || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");if(worldChanged||!ENABLE.get()){releaseOptional();dhDiscovered=false;atmosphereDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged||teleported)settle(now,8);previouslyActive=false;world=mc.level;return;}
             if(!previouslyActive){previouslyActive=true;settle(now,6);return;}
-            if(!DH.get() && dhDiscovered){if(trial!=null&&!trial.knob.persisted())rollback(mc.options,"DH disabled");releaseDh();knobs=vanilla(mc.options);dhDiscovered=false;}
-            if(DH.get()&&!dhDiscovered){var dh=DhKnobs.discover(MAX_DH.get(),DH_RENDERER.get());if(!dh.isEmpty()){var all=new ArrayList<>(knobs);all.addAll(dh);knobs=List.copyOf(all);dhDiscovered=true;}}
+            if(!DH.get()&&dhDiscovered){if(trial!=null)rollback(mc.options,"DH disabled");removeOptional("dh_");dhDiscovered=false;settle(now,6);return;}
+            if(atmosphereDiscovered&&(!ATMOSPHERE.get()||Double.compare(atmosphereMax,MAX_ATMOSPHERE_DISTANCE.get())!=0)){if(trial!=null)rollback(mc.options,"Atmosphere optimizer settings changed");removeOptional("atmosphere_");atmosphereDiscovered=false;settle(now,6);return;}
+            if(DH.get()&&!dhDiscovered){var dh=DhKnobs.discover(MAX_DH.get(),DH_RENDERER.get());if(!dh.isEmpty()){addKnobs(dh);dhDiscovered=true;}}
+            if(ATMOSPHERE.get()&&!atmosphereDiscovered){atmosphereMax=MAX_ATMOSPHERE_DISTANCE.get();addKnobs(AtmosphereKnobs.discover(atmosphereMax));atmosphereDiscovered=true;}
             for(Knob k:knobs){if(k.manuallyChanged() || (remembered.containsKey(k.id())&&!Objects.equals(remembered.get(k.id()),k.get()))){ skipped.add(k.id()); if(trial!=null&&trial.knob==k){journal.clear();trial=null;candidate=null;settle(now,5);LOG.info("Optimizer yielded {} to manual change",k.id());} }}
             if(sceneChanged){if(trial!=null)rollback(mc.options,"scene changed; inconclusive");settle(now,5);return;}
             if(now<notBefore || now-start<TimeUnit.SECONDS.toNanos(WINDOW.get()))return;
@@ -113,15 +121,24 @@ public final class SickosOptimizeClientMod {
                 if(!k.set(next)||!Objects.equals(k.get(),next)){rollback(mc.options,"unsupported adapter change");skipped.add(k.id());settle(now,5);return;}
                 remembered.put(k.id(),next);LOG.info("Optimizer trying {} {} -> {} from {} fps; baseline [{}]",k.id(),before,next,Math.round(s.fps()),s.summary());settle(now,k.settleSeconds());return;}
             LOG.info("Optimizer search exhausted at {} fps (target {}); cooldown; baseline [{}]",Math.round(s.fps()),TARGET.get(),s.summary());exhausted=s;settle(now,COOLDOWN.get());
-        }catch(IOException|RuntimeException e){try{if(trial!=null)rollback(mc.options,"error");}catch(Exception ignoredFailure){}failed=true;releaseDh();LOG.warn("Optimizer disabled for this session; see pending journal if present ({})",e.getClass().getSimpleName());}
+        }catch(IOException|RuntimeException e){try{if(trial!=null)rollback(mc.options,"error");}catch(Exception ignoredFailure){}failed=true;releaseOptional();LOG.warn("Optimizer disabled for this session; see pending journal if present ({})",e.getClass().getSimpleName());}
     }
     private void recover(Options options)throws IOException{
         TrialJournal.Pending p=journal.read();if(p==null)return;Knob k=knobs.stream().filter(q->q.id().equals(p.key())).findFirst().orElse(null);if(k==null&&p.key().equals("clouds"))k=ordered("clouds",options.cloudStatus(),List.of(CloudStatus.OFF,CloudStatus.FAST,CloudStatus.FANCY),6);if(k==null)throw new IOException("Unknown pending knob");
         if(Objects.equals(k.get(),p.after())){if(!k.restore(p.before())||!Objects.equals(k.get(),p.before()))throw new IOException("Pending restore refused");options.save();LOG.info("Optimizer restored interrupted {} trial",k.id());}journal.clear();
     }
     private void rollback(Options options,String reason)throws IOException{Trial t=trial;if(t==null)return;if(Objects.equals(t.knob.get(),t.after)&&!t.knob.manuallyChanged()){if(!t.knob.restore(t.before)||!Objects.equals(t.knob.get(),t.before))throw new IOException("rollback refused");if(t.knob.persisted())options.save();remembered.put(t.knob.id(),t.before);}else if(candidate==null||!Objects.equals(t.knob.get(),t.before)){skipped.add(t.knob.id());}journal.clear();trial=null;candidate=null;LOG.info("Optimizer rolled back {} ({})",t.knob.id(),reason);}
-    private void releaseDh(){for(Knob k:knobs)if(!k.persisted())k.release();}
-    private void shutdown(GameShuttingDownEvent ignored){try{rollback(Minecraft.getInstance().options,"shutdown");}catch(Exception e){LOG.warn("Pending optimizer trial retained for recovery");}releaseDh();}
+    private void addKnobs(List<Knob> extra){var all=new ArrayList<>(knobs);all.addAll(extra);knobs=List.copyOf(all);}
+    private void removeOptional(String prefix){
+        var retained=new ArrayList<Knob>();
+        for(Knob k:knobs){
+            if(!k.persisted()&&k.id().startsWith(prefix)){k.release();remembered.remove(k.id());skipped.remove(k.id());}
+            else retained.add(k);
+        }
+        knobs=List.copyOf(retained);rejected.clear();exhausted=null;
+    }
+    private void releaseOptional(){for(Knob k:knobs)if(!k.persisted())k.release();}
+    private void shutdown(GameShuttingDownEvent ignored){try{rollback(Minecraft.getInstance().options,"shutdown");}catch(Exception e){LOG.warn("Pending optimizer trial retained for recovery");}releaseOptional();}
     private List<Knob> vanilla(Options o){var result=new ArrayList<Knob>(List.of(
             numeric("render_distance",o.renderDistance(),2,MAX_VIEW.get(),2,12),numeric("biome_blend",o.biomeBlendRadius(),0,7,1,10),
             ordered("entity_distance",o.entityDistanceScaling(),List.of(.5,.75,1.0,1.25,1.5,2.0,3.0,4.0,5.0),6),
