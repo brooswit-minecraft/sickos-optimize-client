@@ -1,0 +1,125 @@
+package io.github.brooswitminecraft.sickosoptimizeclient;
+
+import com.mojang.logging.LogUtils;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
+import net.minecraft.client.OptionInstance;
+import net.minecraft.client.CloudStatus;
+import net.minecraft.client.ParticleStatus;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.fml.ModContainer;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.config.ModConfig;
+import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforge.common.ModConfigSpec;
+import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RenderFrameEvent;
+import net.neoforged.neoforge.event.GameShuttingDownEvent;
+import org.slf4j.Logger;
+import java.io.IOException;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+
+@Mod(value=SickosOptimizeClientMod.MODID, dist=Dist.CLIENT)
+public final class SickosOptimizeClientMod {
+    public static final String MODID="sickosoptimizeclient";
+    private static final Logger LOG=LogUtils.getLogger();
+    private static final ModConfigSpec SPEC;
+    private static final ModConfigSpec.BooleanValue ENABLE, DH, CLOUDS, DH_RENDERER;
+    private static final ModConfigSpec.IntValue TARGET, WINDOW, COOLDOWN, MAX_VIEW, MAX_DH, SCENE_DRIFT;
+    static {
+        var b=new ModConfigSpec.Builder();
+        ENABLE=b.comment("Adaptive local-only graphics adjustments. Disable to stop trials; committed vanilla settings are retained.").define("enabled",true);
+        TARGET=b.comment("Target average FPS; performance is measured, never guaranteed.").defineInRange("targetFps",20,10,240);
+        WINDOW=b.comment("Active render sample seconds, after settling.").defineInRange("windowSeconds",12,5,30);
+        COOLDOWN=b.comment("Seconds before revisiting a completed search.").defineInRange("cooldownSeconds",90,20,600);
+        MAX_VIEW=b.comment("Maximum vanilla render distance optimizer may select.").defineInRange("maxVanillaViewDistance",24,2,32);
+        DH=b.comment("Enable temporary public-API Distant Horizons 3.4.1 overrides (no config file writes). Clears on disconnect/disable/shutdown.").define("distantHorizons",true);
+        MAX_DH=b.defineInRange("maxDistantHorizonsRadius",256,16,1024);
+        CLOUDS=b.comment("Allow cloud toggling trials; off preserves the player’s cloud selection.").define("optimizeClouds",false);
+        DH_RENDERER=b.comment("Allow turning the DH renderer on/off; off preserves the player’s renderer selection.").define("optimizeDhRenderer",false);
+        SCENE_DRIFT=b.comment("Maximum displacement from a sample/paired trial origin; larger changes invalidate trials.").defineInRange("maxSceneDriftBlocks",16,2,64);
+        SPEC=b.build();
+    }
+    private final TrialJournal journal=new TrialJournal(FMLPaths.CONFIGDIR.get().resolve("sickosoptimizeclient-pending.properties"));
+    private final double[] gaps=new double[8192];
+    private int count; private double sum; private long lastFrame, start, notBefore;
+    private Object world; private double x,y,z; private boolean position, recovered, failed, previouslyActive, dhDiscovered;
+    private List<Knob> knobs=List.of(); private final Map<String,String> remembered=new HashMap<>(); private final Set<String> skipped=new HashSet<>(); private final Set<String> rejected=new HashSet<>(); private int cursor;
+    private Trial trial; private TrialPolicy.Sample candidate, exhausted; private Scene windowScene; private boolean sceneChanged; private TrialPolicy.Direction lastDirection=TrialPolicy.Direction.HOLD;
+    private record Scene(double x,double y,double z,float yaw,float pitch) {
+        boolean near(Scene other,int max){if(other==null)return false; double dx=x-other.x,dy=y-other.y,dz=z-other.z;return dx*dx+dy*dy+dz*dz<=max*max && Math.abs(Math.IEEEremainder(yaw-other.yaw,360))<=35 && Math.abs(pitch-other.pitch)<=25;}
+    }
+    private static Scene scene(Minecraft mc){return mc.player==null?null:new Scene(mc.player.getX(),mc.player.getY(),mc.player.getZ(),mc.player.getYRot(),mc.player.getXRot());}
+    private record Trial(Knob knob,String before,String after,TrialPolicy.Direction direction,TrialPolicy.Sample baseline,Scene scene) {}
+    public SickosOptimizeClientMod(ModContainer container) {
+        container.registerConfig(ModConfig.Type.CLIENT,SPEC,"sickosoptimizeclient-client.toml");
+        NeoForge.EVENT_BUS.addListener(this::tick); NeoForge.EVENT_BUS.addListener(this::frame); NeoForge.EVENT_BUS.addListener(this::shutdown);
+    }
+    private void frame(RenderFrameEvent.Post ignored){
+        Minecraft mc=Minecraft.getInstance(); if(!previouslyActive || mc.screen!=null || !mc.isWindowActive()) {lastFrame=0;return;}
+        long now=System.nanoTime(); if(now<notBefore){lastFrame=0;return;} Scene here=scene(mc);if(here==null)return;if(windowScene==null)windowScene=here;if(!windowScene.near(here,SCENE_DRIFT.get())||(trial!=null&&!trial.scene.near(here,SCENE_DRIFT.get()))){sceneChanged=true;lastFrame=0;return;} if(lastFrame!=0){double ms=(now-lastFrame)/1_000_000.0;if(ms>0 && ms<=5000 && count<gaps.length){gaps[count++]=ms;sum+=ms;}else if(ms>5000){resetWindow(now);}}
+        lastFrame=now;
+    }
+    private void resetWindow(long now){count=0;sum=0;lastFrame=0;start=now;windowScene=null;sceneChanged=false;}
+    private void settle(long now,int seconds){notBefore=now+TimeUnit.SECONDS.toNanos(seconds);resetWindow(notBefore);}
+    private TrialPolicy.Sample sample(){double[] a=Arrays.copyOf(gaps,count);Arrays.sort(a);return new TrialPolicy.Sample(count==0?0:count*1000.0/sum,count==0?0:a[Math.max(0,(int)Math.ceil(count*.95)-1)],count);}
+    private void tick(ClientTickEvent.Post ignored){
+        if(!SPEC.isLoaded()||failed)return;
+        Minecraft mc=Minecraft.getInstance();long now=System.nanoTime();
+        try {
+            if(!recovered){knobs=vanilla(mc.options);recover(mc.options);recovered=true;}
+            boolean inWorld=ENABLE.get() && mc.level!=null && mc.player!=null && mc.screen==null && !mc.isPaused() && mc.isWindowActive();
+            if(mc.options.framerateLimit().get()>0 && mc.options.framerateLimit().get()<TARGET.get()){inWorld=false;}
+            boolean worldChanged=world!=mc.level;boolean teleported=false;
+            if(mc.player!=null){double nx=mc.player.getX(),ny=mc.player.getY(),nz=mc.player.getZ();teleported=position&&(Math.abs(nx-x)>48||Math.abs(ny-y)>48||Math.abs(nz-z)>48);x=nx;y=ny;z=nz;position=true;}else position=false;
+            if(worldChanged || teleported || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");if(worldChanged||!ENABLE.get()){releaseDh();dhDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged||teleported)settle(now,8);previouslyActive=false;world=mc.level;return;}
+            if(!previouslyActive){previouslyActive=true;settle(now,6);return;}
+            if(!DH.get() && dhDiscovered){if(trial!=null&&!trial.knob.persisted())rollback(mc.options,"DH disabled");releaseDh();knobs=vanilla(mc.options);dhDiscovered=false;}
+            if(DH.get()&&!dhDiscovered){var dh=DhKnobs.discover(MAX_DH.get(),DH_RENDERER.get());if(!dh.isEmpty()){var all=new ArrayList<>(knobs);all.addAll(dh);knobs=List.copyOf(all);dhDiscovered=true;}}
+            for(Knob k:knobs){if(k.manuallyChanged() || (remembered.containsKey(k.id())&&!Objects.equals(remembered.get(k.id()),k.get()))){ skipped.add(k.id()); if(trial!=null&&trial.knob==k){journal.clear();trial=null;candidate=null;settle(now,5);LOG.info("Optimizer yielded {} to manual change",k.id());} }}
+            if(sceneChanged){if(trial!=null)rollback(mc.options,"scene changed; inconclusive");settle(now,5);return;}
+            if(now<notBefore || now-start<TimeUnit.SECONDS.toNanos(WINDOW.get()))return;
+            Scene sampledScene=windowScene;TrialPolicy.Sample s=sample();resetWindow(now);if(!s.valid()){if(trial!=null)rollback(mc.options,"invalid window");settle(now,5);return;}
+            if(trial!=null){Trial t=trial;
+                if(candidate==null){
+                    if(!TrialPolicy.accept(t.direction,t.baseline,s,TARGET.get())){rejected.add(t.knob.id()+":"+t.after);rollback(mc.options,"measured trial rejected");settle(now,t.knob.settleSeconds());return;}
+                    // A/B/A: revert and measure the original under the same bounded view before committing any improvement.
+                    if(!t.knob.restore(t.before)||!Objects.equals(t.knob.get(),t.before))throw new IOException("matched control rollback refused");
+                    remembered.put(t.knob.id(),t.before);candidate=s;settle(now,t.knob.settleSeconds());return;
+                }
+                boolean confirmed=TrialPolicy.confirm(t.direction,t.baseline,candidate,s,TARGET.get());
+                if(confirmed){ // Journal stays until accepted setting is saved; a crash before clear restores conservatively.
+                    if(!t.knob.set(t.after)||!Objects.equals(t.knob.get(),t.after))throw new IOException("confirmed change refused");
+                    if(t.knob.persisted())mc.options.save();remembered.put(t.knob.id(),t.after);journal.clear();LOG.info("Optimizer accepted {} {} -> {} after matched A/B/A ({} / {} / {} fps)",t.knob.id(),t.before,t.after,Math.round(t.baseline.fps()),Math.round(candidate.fps()),Math.round(s.fps()));
+                }else{rejected.add(t.knob.id()+":"+t.after);journal.clear();LOG.info("Optimizer rejected {} after matched control",t.knob.id());}
+                trial=null;candidate=null;settle(now,t.knob.settleSeconds());return;
+            }
+            var direction=TrialPolicy.direction(s,TARGET.get());if(direction==TrialPolicy.Direction.HOLD){settle(now,COOLDOWN.get());return;}
+            if(direction!=lastDirection){rejected.clear();exhausted=null;lastDirection=direction;}
+            if(exhausted!=null){double fpsChange=Math.abs(s.fps()-exhausted.fps())/exhausted.fps();double p95Change=Math.abs(s.p95Millis()-exhausted.p95Millis())/exhausted.p95Millis();if(fpsChange<.15&&p95Change<.20){settle(now,COOLDOWN.get());return;}rejected.clear();exhausted=null;}
+            for(int i=0;i<knobs.size();i++){Knob k=knobs.get(Math.floorMod(cursor++,knobs.size()));if(skipped.contains(k.id())||!k.available())continue;String before=k.get(),next=k.next(before,direction);if(next==null||rejected.contains(k.id()+":"+next))continue;
+                if(k.persisted())journal.write(new TrialJournal.Pending(k.id(),before,next));
+                if(sampledScene==null){journal.clear();settle(now,5);return;}trial=new Trial(k,before,next,direction,s,sampledScene);candidate=null;
+                if(!k.set(next)||!Objects.equals(k.get(),next)){rollback(mc.options,"unsupported adapter change");skipped.add(k.id());settle(now,5);return;}
+                remembered.put(k.id(),next);LOG.info("Optimizer trying {} {} -> {} from {} fps",k.id(),before,next,Math.round(s.fps()));settle(now,k.settleSeconds());return;}
+            LOG.info("Optimizer search exhausted at {} fps (target {}); cooldown",Math.round(s.fps()),TARGET.get());exhausted=s;settle(now,COOLDOWN.get());
+        }catch(IOException|RuntimeException e){try{if(trial!=null)rollback(mc.options,"error");}catch(Exception ignoredFailure){}failed=true;releaseDh();LOG.warn("Optimizer disabled for this session; see pending journal if present ({})",e.getClass().getSimpleName());}
+    }
+    private void recover(Options options)throws IOException{
+        TrialJournal.Pending p=journal.read();if(p==null)return;Knob k=knobs.stream().filter(q->q.id().equals(p.key())).findFirst().orElse(null);if(k==null&&p.key().equals("clouds"))k=ordered("clouds",options.cloudStatus(),List.of(CloudStatus.OFF,CloudStatus.FAST,CloudStatus.FANCY),6);if(k==null)throw new IOException("Unknown pending knob");
+        if(Objects.equals(k.get(),p.after())){if(!k.restore(p.before())||!Objects.equals(k.get(),p.before()))throw new IOException("Pending restore refused");options.save();LOG.info("Optimizer restored interrupted {} trial",k.id());}journal.clear();
+    }
+    private void rollback(Options options,String reason)throws IOException{Trial t=trial;if(t==null)return;if(Objects.equals(t.knob.get(),t.after)&&!t.knob.manuallyChanged()){if(!t.knob.restore(t.before)||!Objects.equals(t.knob.get(),t.before))throw new IOException("rollback refused");if(t.knob.persisted())options.save();remembered.put(t.knob.id(),t.before);}else if(candidate==null||!Objects.equals(t.knob.get(),t.before)){skipped.add(t.knob.id());}journal.clear();trial=null;candidate=null;LOG.info("Optimizer rolled back {} ({})",t.knob.id(),reason);}
+    private void releaseDh(){for(Knob k:knobs)if(!k.persisted())k.release();}
+    private void shutdown(GameShuttingDownEvent ignored){try{rollback(Minecraft.getInstance().options,"shutdown");}catch(Exception e){LOG.warn("Pending optimizer trial retained for recovery");}releaseDh();}
+    private List<Knob> vanilla(Options o){var result=new ArrayList<Knob>(List.of(
+            numeric("render_distance",o.renderDistance(),2,MAX_VIEW.get(),2,12),numeric("biome_blend",o.biomeBlendRadius(),0,7,1,10),
+            ordered("entity_distance",o.entityDistanceScaling(),List.of(.5,.75,1.0,1.25,1.5,2.0,3.0,4.0,5.0),6),
+            ordered("particles",o.particles(),List.of(ParticleStatus.MINIMAL,ParticleStatus.DECREASED,ParticleStatus.ALL),5),
+            ordered("entity_shadows",o.entityShadows(),List.of(false,true),5),ordered("ambient_occlusion",o.ambientOcclusion(),List.of(false,true),10)));
+        if(CLOUDS.get())result.add(ordered("clouds",o.cloudStatus(),List.of(CloudStatus.OFF,CloudStatus.FAST,CloudStatus.FANCY),6));return List.copyOf(result);}
+    private static Knob numeric(String id,OptionInstance<Integer> o,int min,int max,int step,int settle){return new Knob(){public String id(){return id;}public int settleSeconds(){return settle;}public String get(){return o.get().toString();}public String next(String s,TrialPolicy.Direction d){int v=Integer.parseInt(s);int n=d==TrialPolicy.Direction.UP?Math.min(max,v+step):Math.max(min,v-step);return n==v||(d==TrialPolicy.Direction.UP&&n<v)||(d==TrialPolicy.Direction.DOWN&&n>v)?null:String.valueOf(n);}public boolean set(String s){try{int v=Integer.parseInt(s);if(v<0||v>64)return false;o.set(v);return o.get()==v;}catch(RuntimeException e){return false;}}};}
+    private static <T> Knob ordered(String id,OptionInstance<T> o,List<T> values,int settle){return new Knob(){public String id(){return id;}public int settleSeconds(){return settle;}public String get(){return o.get().toString();}public String next(String s,TrialPolicy.Direction d){for(int i=0;i<values.size();i++)if(values.get(i).toString().equals(s)){int n=i+(d==TrialPolicy.Direction.UP?1:-1);return n<0||n>=values.size()?null:values.get(n).toString();}return null;}public boolean set(String s){for(T v:values)if(v.toString().equals(s)){o.set(v);return Objects.equals(o.get(),v);}return false;}};}
+}
