@@ -1,10 +1,14 @@
 package io.github.brooswitminecraft.sickosoptimizeclient;
 
+import java.util.Locale;
+import java.util.Set;
+
 /** Pure, conservative decisions; no external telemetry and no game API. */
 final class TrialPolicy {
     enum Direction { DOWN, HOLD, UP }
     record Sample(double fps, double p95Millis, int frames) {
         boolean valid() { return frames >= 20 && Double.isFinite(fps) && fps > 0 && Double.isFinite(p95Millis) && p95Millis > 0; }
+        String summary() { return String.format(Locale.ROOT,"%.2f fps, p95 %.1f ms, n=%d",fps,p95Millis,frames); }
     }
     static Direction direction(Sample s, int target) {
         if (!s.valid()) return Direction.HOLD;
@@ -13,6 +17,19 @@ final class TrialPolicy {
         if (s.fps >= target * 1.12 && s.p95Millis <= budget * 1.3) return Direction.UP;
         return Direction.HOLD;
     }
+    /** Far below target, probe two lower rungs in one reversible setting trial.
+     * Upscales stay single-step. A rejected larger candidate falls back to one rung. */
+    static String candidate(Knob knob,String before,Direction direction,Sample baseline,int target,Set<String> rejected) {
+        if(!baseline.valid() || direction==Direction.HOLD)return null;
+        String narrow=knob.next(before,direction);
+        if(narrow==null || narrow.equals(before))return null;
+        if(direction==Direction.DOWN && baseline.fps<target*.65){
+            String broad=knob.next(narrow,direction);
+            if(broad!=null&&!broad.equals(narrow)&&!broad.equals(before)&&!rejected.contains(trialKey(knob,before,broad)))return broad;
+        }
+        return rejected.contains(trialKey(knob,before,narrow))?null:narrow;
+    }
+    static String trialKey(Knob knob,String before,String after){return knob.id()+":"+before+"->"+after;}
     static boolean comparable(Sample a, Sample b) {
         return a.valid() && b.valid() && Math.abs(b.fps-a.fps)/a.fps <= .12
                 && Math.abs(b.p95Millis-a.p95Millis)/a.p95Millis <= .25;

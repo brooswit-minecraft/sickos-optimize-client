@@ -84,7 +84,10 @@ public final class SickosOptimizeClientMod {
             Scene sampledScene=windowScene;TrialPolicy.Sample s=sample();resetWindow(now);if(!s.valid()){if(trial!=null)rollback(mc.options,"invalid window");settle(now,5);return;}
             if(trial!=null){Trial t=trial;
                 if(candidate==null){
-                    if(!TrialPolicy.accept(t.direction,t.baseline,s,TARGET.get())){rejected.add(t.knob.id()+":"+t.after);rollback(mc.options,"measured trial rejected");settle(now,t.knob.settleSeconds());return;}
+                    if(!TrialPolicy.accept(t.direction,t.baseline,s,TARGET.get())){
+                        rejected.add(TrialPolicy.trialKey(t.knob,t.before,t.after));
+                        LOG.info("Optimizer rejected {} {} -> {} before matched control; baseline [{}], candidate [{}]",t.knob.id(),t.before,t.after,t.baseline.summary(),s.summary());
+                        rollback(mc.options,"measured trial rejected");settle(now,t.knob.settleSeconds());return;}
                     // A/B/A: revert and measure the original under the same bounded view before committing any improvement.
                     if(!t.knob.restore(t.before)||!Objects.equals(t.knob.get(),t.before))throw new IOException("matched control rollback refused");
                     remembered.put(t.knob.id(),t.before);candidate=s;settle(now,t.knob.settleSeconds());return;
@@ -92,19 +95,24 @@ public final class SickosOptimizeClientMod {
                 boolean confirmed=TrialPolicy.confirm(t.direction,t.baseline,candidate,s,TARGET.get());
                 if(confirmed){ // Journal stays until accepted setting is saved; a crash before clear restores conservatively.
                     if(!t.knob.set(t.after)||!Objects.equals(t.knob.get(),t.after))throw new IOException("confirmed change refused");
-                    if(t.knob.persisted())mc.options.save();remembered.put(t.knob.id(),t.after);journal.clear();LOG.info("Optimizer accepted {} {} -> {} after matched A/B/A ({} / {} / {} fps)",t.knob.id(),t.before,t.after,Math.round(t.baseline.fps()),Math.round(candidate.fps()),Math.round(s.fps()));
-                }else{rejected.add(t.knob.id()+":"+t.after);journal.clear();LOG.info("Optimizer rejected {} after matched control",t.knob.id());}
+                    if(t.knob.persisted())mc.options.save();remembered.put(t.knob.id(),t.after);journal.clear();
+                    rejected.clear();exhausted=null; // A committed setting changes the baseline for other knobs.
+                    LOG.info("Optimizer accepted {} {} -> {} after matched A/B/A ({} / {} / {} fps); baseline [{}], candidate [{}], control [{}]",t.knob.id(),t.before,t.after,Math.round(t.baseline.fps()),Math.round(candidate.fps()),Math.round(s.fps()),t.baseline.summary(),candidate.summary(),s.summary());
+                }else{
+                    rejected.add(TrialPolicy.trialKey(t.knob,t.before,t.after));journal.clear();
+                    String reason=TrialPolicy.comparable(t.baseline,s)?"no repeatable gain":"baseline drift";
+                    LOG.info("Optimizer rejected {} {} -> {} after matched control ({}); baseline [{}], candidate [{}], control [{}]",t.knob.id(),t.before,t.after,reason,t.baseline.summary(),candidate.summary(),s.summary());}
                 trial=null;candidate=null;settle(now,t.knob.settleSeconds());return;
             }
             var direction=TrialPolicy.direction(s,TARGET.get());if(direction==TrialPolicy.Direction.HOLD){settle(now,COOLDOWN.get());return;}
             if(direction!=lastDirection){rejected.clear();exhausted=null;lastDirection=direction;}
             if(exhausted!=null){double fpsChange=Math.abs(s.fps()-exhausted.fps())/exhausted.fps();double p95Change=Math.abs(s.p95Millis()-exhausted.p95Millis())/exhausted.p95Millis();if(fpsChange<.15&&p95Change<.20){settle(now,COOLDOWN.get());return;}rejected.clear();exhausted=null;}
-            for(int i=0;i<knobs.size();i++){Knob k=knobs.get(Math.floorMod(cursor++,knobs.size()));if(skipped.contains(k.id())||!k.available())continue;String before=k.get(),next=k.next(before,direction);if(next==null||rejected.contains(k.id()+":"+next))continue;
+            for(int i=0;i<knobs.size();i++){Knob k=knobs.get(Math.floorMod(cursor++,knobs.size()));if(skipped.contains(k.id())||!k.available())continue;String before=k.get(),next=TrialPolicy.candidate(k,before,direction,s,TARGET.get(),rejected);if(next==null)continue;
                 if(k.persisted())journal.write(new TrialJournal.Pending(k.id(),before,next));
                 if(sampledScene==null){journal.clear();settle(now,5);return;}trial=new Trial(k,before,next,direction,s,sampledScene);candidate=null;
                 if(!k.set(next)||!Objects.equals(k.get(),next)){rollback(mc.options,"unsupported adapter change");skipped.add(k.id());settle(now,5);return;}
-                remembered.put(k.id(),next);LOG.info("Optimizer trying {} {} -> {} from {} fps",k.id(),before,next,Math.round(s.fps()));settle(now,k.settleSeconds());return;}
-            LOG.info("Optimizer search exhausted at {} fps (target {}); cooldown",Math.round(s.fps()),TARGET.get());exhausted=s;settle(now,COOLDOWN.get());
+                remembered.put(k.id(),next);LOG.info("Optimizer trying {} {} -> {} from {} fps; baseline [{}]",k.id(),before,next,Math.round(s.fps()),s.summary());settle(now,k.settleSeconds());return;}
+            LOG.info("Optimizer search exhausted at {} fps (target {}); cooldown; baseline [{}]",Math.round(s.fps()),TARGET.get(),s.summary());exhausted=s;settle(now,COOLDOWN.get());
         }catch(IOException|RuntimeException e){try{if(trial!=null)rollback(mc.options,"error");}catch(Exception ignoredFailure){}failed=true;releaseDh();LOG.warn("Optimizer disabled for this session; see pending journal if present ({})",e.getClass().getSimpleName());}
     }
     private void recover(Options options)throws IOException{
