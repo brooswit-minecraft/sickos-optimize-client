@@ -9,6 +9,7 @@
   "sickosoptimizeclient.configuration.maxVanillaViewDistance": "Maximum view distance",
   "sickosoptimizeclient.configuration.distantHorizons": "Tune Distant Horizons",
   "sickosoptimizeclient.configuration.maxDistantHorizonsRadius": "Maximum DH radius",
+  "sickosoptimizeclient.configuration.optimizeDhHorizontalQuality": "Tune DH horizontal quality",
   "sickosoptimizeclient.configuration.optimizeClouds": "Allow cloud changes",
   "sickosoptimizeclient.configuration.optimizeDhRenderer": "Allow DH renderer changes",
   "sickosoptimizeclient.configuration.maxSceneDriftBlocks": "Maximum trial movement (blocks)",

@@ -16,3 +16,5 @@ are considered first when the current baseline is comparable; prior no-gain
 transitions move later in the search, but are not excluded. Unmeasured settings
 remain eligible, and all changes still require fresh confirmation. This history
 is not persisted or exported.
+
+Distant Horizons 3.4.1 horizontal detail falloff is an optional independent tuning knob (optimizeDhHorizontalQuality, default true). Trials use the public enum ladder, wait 30 seconds for settling and release their temporary override on disable. Manual DH changes or another mod's replacement override take priority. No stored DH setting or distance-generation behavior is rewritten.

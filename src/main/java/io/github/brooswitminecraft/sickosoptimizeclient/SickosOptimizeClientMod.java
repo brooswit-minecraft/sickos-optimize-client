@@ -26,7 +26,7 @@ public final class SickosOptimizeClientMod {
     public static final String MODID="sickosoptimizeclient";
     private static final Logger LOG=LogUtils.getLogger();
     private static final ModConfigSpec SPEC;
-    private static final ModConfigSpec.BooleanValue ENABLE, DH, CLOUDS, DH_RENDERER, ATMOSPHERE;
+    private static final ModConfigSpec.BooleanValue ENABLE, DH, CLOUDS, DH_RENDERER, DH_HORIZONTAL, ATMOSPHERE;
     private static final ModConfigSpec.DoubleValue MAX_ATMOSPHERE_DISTANCE, FAST_ATMOSPHERE_CAP;
     private static final ModConfigSpec.IntValue TARGET, WINDOW, COOLDOWN, MAX_VIEW, MAX_DH, SCENE_DRIFT, SUSTAINED;
     static {
@@ -38,6 +38,7 @@ public final class SickosOptimizeClientMod {
         MAX_VIEW=b.comment("Maximum vanilla render distance optimizer may select.").defineInRange("maxVanillaViewDistance",24,2,32);
         DH=b.comment("Enable temporary public-API Distant Horizons 3.4.1 overrides (no config file writes). Clears on disconnect/disable/shutdown.").define("distantHorizons",true);
         MAX_DH=b.defineInRange("maxDistantHorizonsRadius",256,16,1024);
+        DH_HORIZONTAL=b.comment("Allow temporary DH horizontal detail falloff trials with a 30-second settling period. Does not write DH settings.").define("optimizeDhHorizontalQuality",true);
         ATMOSPHERE=b.comment("Allow temporary Atmosphere visual distance trials, never disabling fog or changing simulation. Manual config reload wins.").define("optimizeAtmosphereDistance",true);
         MAX_ATMOSPHERE_DISTANCE=b.defineInRange("maxAtmosphereDistanceMultiplier",4.0,0.25,4.0);
         FAST_ATMOSPHERE_CAP=b.comment("Temporary maximum fog distance on high-speed or cold travel; 4 disables the guard. Never increases quality mid-travel. Still-scene experiments recover quality gradually. Requires Atmosphere tuning.").defineInRange("fastTravelAtmosphereDistanceCap",1.0,0.25,4.0);
@@ -50,7 +51,7 @@ public final class SickosOptimizeClientMod {
     private final TrialJournal journal=new TrialJournal(FMLPaths.CONFIGDIR.get().resolve("sickosoptimizeclient-pending.properties"));
     private final double[] gaps=new double[8192];
     private int count; private double sum; private long lastFrame, start, notBefore;
-    private Object world; private boolean recovered, failed, previouslyActive, dhDiscovered, atmosphereDiscovered;
+    private Object world; private boolean recovered, failed, previouslyActive, dhDiscovered, dhHorizontalDiscovered, atmosphereDiscovered;
     private final MotionTracker motion = new MotionTracker();
     private final FastTravelGuard fastTravelGuard = new FastTravelGuard();
     private final MotionSampleWindow motionSamples = new MotionSampleWindow();
@@ -92,11 +93,13 @@ public final class SickosOptimizeClientMod {
             boolean inWorld=ENABLE.get() && mc.level!=null && mc.player!=null && mc.screen==null && !mc.isPaused() && mc.isWindowActive();
             if(mc.options.framerateLimit().get()>0 && mc.options.framerateLimit().get()<TARGET.get()){inWorld=false;}
             boolean worldChanged=world!=mc.level;
-            if(worldChanged || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");motion.reset();motionSamples.state(MotionTracker.State.WARMING);lastStableMotion=MotionTracker.State.WARMING;if(worldChanged||!ENABLE.get()){fastTravelGuard.reset();releaseOptional();dhDiscovered=false;atmosphereDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();evidence.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged)settle(now,8);previouslyActive=false;world=mc.level;return;}
+            if(worldChanged || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");motion.reset();motionSamples.state(MotionTracker.State.WARMING);lastStableMotion=MotionTracker.State.WARMING;if(worldChanged||!ENABLE.get()){fastTravelGuard.reset();releaseOptional();dhDiscovered=false;dhHorizontalDiscovered=false;atmosphereDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();evidence.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged)settle(now,8);previouslyActive=false;world=mc.level;return;}
             MotionTracker.State workload=motion.observe(now,mc.player.getX(),mc.player.getY(),mc.player.getZ(),SUSTAINED.get());
-            if(!DH.get()&&dhDiscovered){if(trial!=null)rollback(mc.options,"DH disabled");removeOptional("dh_");motionSamples.clear();dhDiscovered=false;settle(now,6);return;}
+            if(!DH.get()&&dhDiscovered){if(trial!=null)rollback(mc.options,"DH disabled");removeOptional("dh_");motionSamples.clear();dhDiscovered=false;dhHorizontalDiscovered=false;settle(now,6);return;}
             if(atmosphereDiscovered&&(!ATMOSPHERE.get()||Double.compare(atmosphereMax,MAX_ATMOSPHERE_DISTANCE.get())!=0)){if(trial!=null)rollback(mc.options,"Atmosphere optimizer settings changed");removeOptional("atmosphere_");motionSamples.clear();atmosphereDiscovered=false;settle(now,6);return;}
             if(DH.get()&&!dhDiscovered){var dh=DhKnobs.discover(MAX_DH.get(),DH_RENDERER.get());if(!dh.isEmpty()){addKnobs(dh);dhDiscovered=true;}}
+            if(dhHorizontalDiscovered&&!DH_HORIZONTAL.get()){if(trial!=null)rollback(mc.options,"DH horizontal quality disabled");removeOptional(DhKnobs.HORIZONTAL_ID);motionSamples.clear();dhHorizontalDiscovered=false;settle(now,6);return;}
+            if(DH.get()&&dhDiscovered&&DH_HORIZONTAL.get()&&!dhHorizontalDiscovered){addKnobs(DhKnobs.discoverHorizontalQuality());dhHorizontalDiscovered=true;}
             if(ATMOSPHERE.get()&&!atmosphereDiscovered){atmosphereMax=MAX_ATMOSPHERE_DISTANCE.get();addKnobs(AtmosphereKnobs.discover(atmosphereMax));atmosphereDiscovered=true;}
             for(Knob k:knobs){if(k.manuallyChanged() || (remembered.containsKey(k.id())&&!Objects.equals(remembered.get(k.id()),k.get()))){ if(skipped.add(k.id())){motionSamples.clear();evidence.clear();} if(trial!=null&&trial.knob==k){journal.clear();trial=null;candidate=null;settle(now,5);LOG.info("Optimizer yielded {} to manual change",k.id());} }}
             // Roll back the interrupted trial before any new motion state may collect samples.
