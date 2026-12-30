@@ -26,9 +26,9 @@ public final class SickosOptimizeClientMod {
     public static final String MODID="sickosoptimizeclient";
     private static final Logger LOG=LogUtils.getLogger();
     private static final ModConfigSpec SPEC;
-    private static final ModConfigSpec.BooleanValue ENABLE, DH, CLOUDS, DH_RENDERER, DH_HORIZONTAL, ATMOSPHERE, ATMOSPHERE_SLICES, ATMOSPHERE_LIGHTING, ATMOSPHERE_MODE, ATMOSPHERE_RAY_QUALITY;
+    private static final ModConfigSpec.BooleanValue ENABLE, EMINUS, EMINUS_DETAIL, DH, CLOUDS, DH_RENDERER, DH_HORIZONTAL, ATMOSPHERE, ATMOSPHERE_SLICES, ATMOSPHERE_LIGHTING, ATMOSPHERE_MODE, ATMOSPHERE_RAY_QUALITY;
     private static final ModConfigSpec.DoubleValue MAX_ATMOSPHERE_DISTANCE, FAST_ATMOSPHERE_CAP;
-    private static final ModConfigSpec.IntValue TARGET, WINDOW, COOLDOWN, MAX_VIEW, MAX_DH, SCENE_DRIFT, SUSTAINED, MAX_ATMOSPHERE_SLICES, MAX_ATMOSPHERE_LIGHTING, MAX_RAY_GRID, MAX_RAY_STEPS;
+    private static final ModConfigSpec.IntValue MAX_EMINUS_CELLS, MAX_EMINUS_DETAIL, TARGET, WINDOW, COOLDOWN, MAX_VIEW, MAX_DH, SCENE_DRIFT, SUSTAINED, MAX_ATMOSPHERE_SLICES, MAX_ATMOSPHERE_LIGHTING, MAX_RAY_GRID, MAX_RAY_STEPS;
     static {
         var b=new ModConfigSpec.Builder();
         ENABLE=b.comment("Adaptive local-only graphics adjustments. Disable to stop trials and retain last accepted settings. Incomplete trials roll back. DH accepted overrides remain in this client session only.").define("enabled",true);
@@ -36,6 +36,10 @@ public final class SickosOptimizeClientMod {
         WINDOW=b.comment("Active render sample seconds, after settling.").defineInRange("windowSeconds",12,5,30);
         COOLDOWN=b.comment("Seconds before revisiting a completed search.").defineInRange("cooldownSeconds",90,20,600);
         MAX_VIEW=b.comment("Maximum vanilla render distance optimizer may select.").defineInRange("maxVanillaViewDistance",24,2,32);
+        EMINUS=b.comment("Tune native Eminus 0.12.1 via its own config service when installed. Range verified on a native GPU; disable to preserve your current setting.").define("eminus",true);
+        MAX_EMINUS_CELLS=b.comment("Maximum Eminus far-distance radius in 32-chunk cells. Conservative two-cell default; raise manually if additional reach matters.").defineInRange("maxEminusFarRenderCells",2,1,64);
+        EMINUS_DETAIL=b.comment("Allow experimental Eminus detail distance trials; opt in for additional quality tuning.").define("optimizeEminusDetailDistance",false);
+        MAX_EMINUS_DETAIL=b.comment("Maximum detail distance rank: 0 minimal, 1 low, 2 medium, 3 high, 4 ultra.").defineInRange("maxEminusDetailDistance",2,0,4);
         DH=b.comment("Tune Distant Horizons 3.4.1 through its public session API. Accepted overrides freeze on disable; no DH config file writes.").define("distantHorizons",true);
         MAX_DH=b.defineInRange("maxDistantHorizonsRadius",256,16,1024);
         DH_HORIZONTAL=b.comment("Allow temporary DH horizontal detail falloff trials with a 30-second settling period. Does not write DH settings.").define("optimizeDhHorizontalQuality",true);
@@ -71,6 +75,7 @@ public final class SickosOptimizeClientMod {
     private double atmosphereMax;
     private boolean dhRendererAllowed;
     private int dhRadiusMax; private long nextDhDiscovery;
+    private boolean eminusDiscovered,eminusDetailAllowed; private int eminusCellsMax,eminusDetailMax; private long nextEminusDiscovery,nextEminusRecovery;
     private int atmosphereSlicesMax, atmosphereLightingMax, rayGridMax, rayStepsMax;
     private boolean atmosphereModeDiscovered, atmosphereRayDiscovered;
     private final WindowEligibility windowEligibility=new WindowEligibility();
@@ -107,11 +112,28 @@ public final class SickosOptimizeClientMod {
         try {
             if(!recovered){knobs=vanilla(mc.options);recover(mc.options);recovered=true;}
             frozenOptional.validate();
+            if(trial==null&&now>=nextEminusRecovery){
+                EminusKnobs.recover(FMLPaths.CONFIGDIR.get());
+                nextEminusRecovery=now+TimeUnit.SECONDS.toNanos(10);
+            }
             boolean inWorld=ENABLE.get() && mc.level!=null && mc.player!=null && mc.screen==null && !mc.isPaused() && mc.isWindowActive();
             if(mc.options.framerateLimit().get()>0 && mc.options.framerateLimit().get()<TARGET.get()){inWorld=false;}
             boolean worldChanged=world!=mc.level;
-            if(worldChanged || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");restoreFastAtmosphereGuard();fastTravelGuard.reset();motion.reset();motionSamples.state(MotionTracker.State.WARMING);lastStableMotion=MotionTracker.State.WARMING;if(worldChanged||!ENABLE.get()){freezeOptional();dhDiscovered=false;dhHorizontalDiscovered=false;atmosphereDiscovered=false;atmosphereSlicesDiscovered=false;atmosphereLightingDiscovered=false;atmosphereModeDiscovered=false;atmosphereRayDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();evidence.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged)settle(now,8);previouslyActive=false;world=mc.level;return;}
+            if(worldChanged || !inWorld){if(trial!=null)rollback(mc.options,"interrupted");restoreFastAtmosphereGuard();fastTravelGuard.reset();motion.reset();motionSamples.state(MotionTracker.State.WARMING);lastStableMotion=MotionTracker.State.WARMING;if(worldChanged||!ENABLE.get()){freezeOptional();eminusDiscovered=false;dhDiscovered=false;dhHorizontalDiscovered=false;atmosphereDiscovered=false;atmosphereSlicesDiscovered=false;atmosphereLightingDiscovered=false;atmosphereModeDiscovered=false;atmosphereRayDiscovered=false;knobs=vanilla(mc.options);remembered.clear();skipped.clear();rejected.clear();evidence.clear();exhausted=null;cursor=0;}if(previouslyActive||worldChanged)settle(now,8);previouslyActive=false;world=mc.level;return;}
             MotionTracker.State workload=motion.observe(now,mc.player.getX(),mc.player.getY(),mc.player.getZ(),SUSTAINED.get());
+            if(eminusDiscovered&&(!EMINUS.get()||eminusDetailAllowed!=EMINUS_DETAIL.get()||eminusCellsMax!=MAX_EMINUS_CELLS.get()||eminusDetailMax!=MAX_EMINUS_DETAIL.get())){
+                if(trial!=null)rollback(mc.options,"Eminus optimizer settings changed");removeOptional(EminusKnobs.PREFIX);
+                eminusDiscovered=false;motionSamples.clear();settle(now,30);return;
+            }
+            if(EMINUS.get()&&!eminusDiscovered&&now>=nextEminusDiscovery){
+                eminusCellsMax=MAX_EMINUS_CELLS.get();eminusDetailMax=MAX_EMINUS_DETAIL.get();eminusDetailAllowed=EMINUS_DETAIL.get();
+                var added=EminusKnobs.discover(FMLPaths.CONFIGDIR.get(),eminusCellsMax,eminusDetailMax,eminusDetailAllowed);
+                nextEminusDiscovery=now+TimeUnit.SECONDS.toNanos(10);
+                if(!added.isEmpty()){
+                    if(trial!=null)rollback(mc.options,"Eminus integration available");
+                    addKnobs(added);eminusDiscovered=true;settle(now,30);return;
+                }
+            }
             if(!DH.get()&&(dhDiscovered||dhHorizontalDiscovered)){if(trial!=null)rollback(mc.options,"DH disabled");removeOptional("dh_");motionSamples.clear();dhDiscovered=false;dhHorizontalDiscovered=false;settle(now,6);return;}
             if(atmosphereDiscovered&&(!ATMOSPHERE.get()||Double.compare(atmosphereMax,MAX_ATMOSPHERE_DISTANCE.get())!=0)){if(trial!=null)rollback(mc.options,"Atmosphere optimizer settings changed");removeOptional(AtmosphereKnobs.ID);motionSamples.clear();atmosphereDiscovered=false;settle(now,6);return;}
             if(dhDiscovered&&(dhRendererAllowed!=DH_RENDERER.get()||dhRadiusMax!=MAX_DH.get())){if(trial!=null)rollback(mc.options,"DH renderer tuning changed");removeOptional("dh_");dhDiscovered=false;dhHorizontalDiscovered=false;settle(now,6);return;}
@@ -258,6 +280,7 @@ public final class SickosOptimizeClientMod {
         else if(id.equals(AtmosphereLightingKnobs.ID))atmosphereLightingDiscovered=false;
         else if(id.equals(AtmosphereFogKnobs.MODE_ID))atmosphereModeDiscovered=false;
         else if(id.equals(AtmosphereFogKnobs.GRID_ID)||id.equals(AtmosphereFogKnobs.STEPS_ID))atmosphereRayDiscovered=false;
+        else if(id.startsWith(EminusKnobs.PREFIX))eminusDiscovered=false;
         else if(id.equals(DhKnobs.HORIZONTAL_ID))dhHorizontalDiscovered=false;
         else if(id.startsWith("dh_"))dhDiscovered=false;
     }

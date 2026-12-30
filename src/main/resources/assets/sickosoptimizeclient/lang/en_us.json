@@ -24,5 +24,9 @@
   "sickosoptimizeclient.configuration.optimizeAtmosphereRenderMode": "Experimental fog renderer tuning",
   "sickosoptimizeclient.configuration.optimizeAtmosphereRaymarchQuality": "Experimental raymarch quality tuning",
   "sickosoptimizeclient.configuration.maxAtmosphereRayGrid": "Maximum raymarch grid resolution",
-  "sickosoptimizeclient.configuration.maxAtmosphereRaySteps": "Maximum raymarch sampling steps"
+  "sickosoptimizeclient.configuration.maxAtmosphereRaySteps": "Maximum raymarch sampling steps",
+  "sickosoptimizeclient.configuration.eminus": "Eminus tuning",
+  "sickosoptimizeclient.configuration.maxEminusFarRenderCells": "Maximum Eminus radius (32-chunk cells)",
+  "sickosoptimizeclient.configuration.optimizeEminusDetailDistance": "Experimental Eminus LOD detail tuning",
+  "sickosoptimizeclient.configuration.maxEminusDetailDistance": "Maximum Eminus detail rank (0\u20134)"
 }
